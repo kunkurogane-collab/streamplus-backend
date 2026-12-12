@@ -1,3 +1,33 @@
+const express = require('express');
+const cors = require('cors');
+const { execFile } = require('child_process');
+const https = require('https');
+const http = require('http');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.use(cors());
+app.use(express.json());
+
+// Cache URL stream audio selama 3 jam agar pemutaran ulang instan
+const streamCache = new Map();
+const CACHE_TTL_MS = 3 * 60 * 60 * 1000;
+
+/**
+ * Helper: Menjalankan perintah yt-dlp secara aman
+ */
+function runYtDlp(args) {
+  return new Promise((resolve, reject) => {
+    execFile('yt-dlp', args, { maxBuffer: 1024 * 1024 * 10, timeout: 30000 }, (error, stdout, stderr) => {
+      if (error) {
+        return reject(new Error(stderr || error.message));
+      }
+      resolve(stdout.trim());
+    });
+  });
+}
+
 /**
  * Helper: Format angka view ke format ringkas Indonesia (rb / jt / M)
  */
@@ -40,6 +70,54 @@ function formatUploadedAgo(item) {
   if (diffSec < year) return `${Math.floor(diffSec / month)} bulan lalu`;
   return `${Math.floor(diffSec / year)} tahun lalu`;
 }
+
+/**
+ * Helper: Ekstrak metadata & URL audio terbaik dari video YouTube
+ */
+async function getAudioStreamInfo(videoId) {
+  const cached = streamCache.get(videoId);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+
+  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const rawJson = await runYtDlp([
+    videoUrl,
+    '-f', 'bestaudio[ext=m4a]/bestaudio',
+    '--dump-single-json',
+    '--no-playlist',
+    '--no-warnings'
+  ]);
+
+  const info = JSON.parse(rawJson);
+  const streamData = {
+    id: videoId,
+    title: info.title || 'Unknown Title',
+    artist: info.uploader || info.channel || 'YouTube Audio',
+    duration: info.duration || 0,
+    thumbnail: info.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    streamUrl: info.url,
+    mimeType: info.ext === 'm4a' ? 'audio/mp4' : 'audio/webm'
+  };
+
+  streamCache.set(videoId, {
+    data: streamData,
+    expiresAt: Date.now() + CACHE_TTL_MS
+  });
+
+  return streamData;
+}
+
+/**
+ * Health check endpoint
+ */
+app.get('/', (req, res) => {
+  res.json({
+    status: 'online',
+    service: 'StreamPlus Web Backend API',
+    endpoints: ['/api/search?q=judul+lagu', '/api/proxy?id=VIDEO_ID']
+  });
+});
 
 /**
  * GET /api/search?q=<kata_kunci>
@@ -114,7 +192,6 @@ app.get('/api/proxy', async (req, res) => {
     }
 
     const proxyReq = client.get(targetUrl, { headers }, (proxyRes) => {
-      // Jika URL cache kedaluwarsa (403/410), hapus cache & coba ulang sekali
       if (proxyRes.statusCode === 403 || proxyRes.statusCode === 410) {
         streamCache.delete(videoId);
         return res.status(502).json({ error: 'Stream kedaluwarsa, silakan putar ulang.' });
